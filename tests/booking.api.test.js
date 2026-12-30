@@ -622,4 +622,175 @@ describe('Booking API', () => {
       assert.equal(after.endTime, target.endTime);
     }
   });
+
+  it('orders GET /api/bookings?owner=... by date ASC, start_time ASC, id ASC', async () => {
+    const owner = 'OrderOwner';
+    const targetDate = '2031-03-10';
+    const slots = [
+      {title: 'Buổi chiều', startTime: '14:00', endTime: '15:00'},
+      {title: 'Buổi sáng', startTime: '08:00', endTime: '09:00'},
+      {title: 'Buổi trưa', startTime: '11:00', endTime: '12:00'},
+    ];
+
+    for (const slot of slots) {
+      const res = await api('/api/bookings', {
+        method: 'POST',
+        body: JSON.stringify({
+          roomId: 1,
+          owner,
+          title: slot.title,
+          date: targetDate,
+          startTime: slot.startTime,
+          endTime: slot.endTime,
+        }),
+      });
+      assert.equal(res.status, 201);
+    }
+
+    const listRes = await api(`/api/bookings?owner=${encodeURIComponent(owner)}`);
+    assert.equal(listRes.status, 200);
+    assert.deepEqual(
+      listRes.body.map((b) => b.startTime),
+      ['08:00', '11:00', '14:00'],
+    );
+  });
+
+  it('preserves raw whitespace in owner and title for single bookings', async () => {
+    const rawOwner = '  Minh  ';
+    const rawTitle = '  Họp có khoảng trắng  ';
+    const createRes = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 1,
+        owner: rawOwner,
+        title: rawTitle,
+        date: '2031-03-11',
+        startTime: '09:00',
+        endTime: '10:00',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+
+    const listRes = await api(`/api/bookings?owner=${encodeURIComponent(rawOwner)}`);
+    assert.equal(listRes.status, 200);
+    const created = listRes.body.find((b) => b.date === '2031-03-11');
+    assert.ok(created);
+    assert.equal(created.owner, rawOwner);
+    assert.equal(created.title, rawTitle);
+  });
+
+  it('supports cancelling a booking via POST /api/bookings/:id/cancel', async () => {
+    const createRes = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 2,
+        owner: 'PostCancelOwner',
+        title: 'Hủy bằng POST',
+        date: '2031-03-12',
+        startTime: '10:00',
+        endTime: '11:00',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+
+    const created = (await api('/api/bookings?owner=PostCancelOwner')).body.find(
+      (b) => b.title === 'Hủy bằng POST',
+    );
+    assert.ok(created);
+
+    const cancelRes = await api(`/api/bookings/${created.id}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({scope: 'single'}),
+    });
+    assert.equal(cancelRes.status, 200);
+    assert.equal(cancelRes.body.ok, true);
+    assert.equal(cancelRes.body.status, 'cancelled');
+    assert.deepEqual(cancelRes.body.cancelledIds, [created.id]);
+
+    const after = (await api('/api/bookings?owner=PostCancelOwner')).body.find((b) => b.id === created.id);
+    assert.equal(after.status, 'cancelled');
+  });
+
+  it('handles cancelling an already-cancelled booking idempotently for single and cancels later booked items for following', async () => {
+    // 1. Single booking: re-cancelling returns 200 with cancelledIds: []
+    const singleCreate = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 3,
+        owner: 'RecancelOwner',
+        title: 'Lịch đơn hủy lại',
+        date: '2031-03-15',
+        startTime: '09:00',
+        endTime: '10:00',
+      }),
+    });
+    assert.equal(singleCreate.status, 201);
+
+    const singleBooking = (await api('/api/bookings?owner=RecancelOwner')).body.find(
+      (b) => b.title === 'Lịch đơn hủy lại',
+    );
+    assert.ok(singleBooking);
+
+    const firstCancel = await api(`/api/bookings/${singleBooking.id}/cancel`, {
+      method: 'PATCH',
+      body: JSON.stringify({scope: 'single'}),
+    });
+    assert.equal(firstCancel.status, 200);
+    assert.deepEqual(firstCancel.body.cancelledIds, [singleBooking.id]);
+
+    const secondCancel = await api(`/api/bookings/${singleBooking.id}/cancel`, {
+      method: 'PATCH',
+      body: JSON.stringify({scope: 'single'}),
+    });
+    assert.equal(secondCancel.status, 200);
+    assert.equal(secondCancel.body.ok, true);
+    assert.equal(secondCancel.body.status, 'cancelled');
+    assert.deepEqual(secondCancel.body.cancelledIds, []);
+
+    // 2. Weekly series: cancelling scope='following' from an already-cancelled first occurrence cancels remaining booked occurrences
+    const seriesCreate = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 3,
+        owner: 'RecancelOwner',
+        title: 'Chuỗi hủy từ buổi đã hủy',
+        date: '2031-04-01',
+        startTime: '14:00',
+        endTime: '15:00',
+        repeatWeekly: true,
+        weeks: 3,
+      }),
+    });
+    assert.equal(seriesCreate.status, 201);
+
+    const occurrences = (await api('/api/bookings?owner=RecancelOwner')).body.filter(
+      (b) => b.seriesId === seriesCreate.body.seriesId,
+    );
+    assert.equal(occurrences.length, 3);
+    const [firstOcc, secondOcc, thirdOcc] = occurrences;
+
+    const cancelFirstOnly = await api(`/api/bookings/${firstOcc.id}/cancel`, {
+      method: 'PATCH',
+      body: JSON.stringify({scope: 'single'}),
+    });
+    assert.equal(cancelFirstOnly.status, 200);
+    assert.deepEqual(cancelFirstOnly.body.cancelledIds, [firstOcc.id]);
+
+    const cancelFollowingFromCancelled = await api(`/api/bookings/${firstOcc.id}/cancel`, {
+      method: 'PATCH',
+      body: JSON.stringify({scope: 'following'}),
+    });
+    assert.equal(cancelFollowingFromCancelled.status, 200);
+    assert.equal(cancelFollowingFromCancelled.body.ok, true);
+    assert.equal(cancelFollowingFromCancelled.body.status, 'cancelled');
+    assert.deepEqual(cancelFollowingFromCancelled.body.cancelledIds, [secondOcc.id, thirdOcc.id]);
+
+    const updated = (await api('/api/bookings?owner=RecancelOwner')).body.filter(
+      (b) => b.seriesId === seriesCreate.body.seriesId,
+    );
+    assert.deepEqual(
+      updated.map((b) => b.status),
+      ['cancelled', 'cancelled', 'cancelled'],
+    );
+  });
 });
